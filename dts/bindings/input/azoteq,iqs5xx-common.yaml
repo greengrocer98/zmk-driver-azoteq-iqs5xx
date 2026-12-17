@@ -1,10 +1,17 @@
 properties:
+  detect-gpios:
+    type: phandle-array
+    required: true
+    description: "Detect pin for the Azoteq IQS5xx trackpad connection"
+
   rdy-gpios:
     type: phandle-array
+    required: true
     description: "Data Ready pin for the Azoteq IQS5xx trackpad"
   
   reset-gpios:
     type: phandle-array
+    required: true
     description: "Reset pin for the Azoteq IQS5xx trackpad"
 
   one-finger-tap:

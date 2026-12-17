@@ -1,5 +1,7 @@
 #include <zephyr/device.h>
 
+#define IQS5XX_DETECT_DEBOUNCE_MS 30
+
 #define IQS5XX_NUM_FINGERS 0x0011
 #define IQS5XX_REL_X 0x0012          // 2 bytes.
 #define IQS5XX_REL_Y 0x0014          // 2 bytes.
@@ -134,6 +136,7 @@
 
 struct iqs5xx_config {
     struct i2c_dt_spec i2c;
+    struct gpio_dt_spec detect_gpio;
     struct gpio_dt_spec rdy_gpio;
     struct gpio_dt_spec reset_gpio;
 
@@ -172,11 +175,16 @@ struct iqs5xx_config {
 
 struct iqs5xx_data {
     const struct device *dev;
+    struct gpio_callback detect_cb;
     struct gpio_callback rdy_cb;
+    struct k_work_delayable power_work;
     struct k_work work;
     struct k_work_delayable button_release_work;
     // TODO: Pack flags into a bitfield to save space.
     bool initialized;
+    // Flag to indicate detect pin state
+    bool detect_state_valid;
+    int detect_state;
     // Flag to indicate if the button was pressed in a previous cycle.
     uint8_t buttons_pressed;
     bool active_hold;

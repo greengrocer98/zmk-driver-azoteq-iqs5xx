@@ -14,10 +14,58 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/pm/device.h>
+#include <drivers/ext_power.h>
 
 #include "iqs5xx.h"
 
 LOG_MODULE_REGISTER(iqs5xx, CONFIG_INPUT_LOG_LEVEL);
+
+static int iqs5xx_i2c_resume(const struct device *dev)
+{
+    const struct iqs5xx_config *config = dev->config;
+
+    if (!device_is_ready(config->i2c.bus)) {
+        LOG_ERR("I2C controller is not ready");
+        return -ENODEV;
+    }
+
+#ifdef CONFIG_PM_DEVICE
+    int ret = pm_device_action_run(
+        config->i2c.bus,
+        PM_DEVICE_ACTION_RESUME
+    );
+
+    if (ret < 0 && ret != -EALREADY) {
+        LOG_ERR("Failed to resume I2C controller: %d", ret);
+        return ret;
+    }
+#endif
+
+    LOG_INF("I2C controller resumed");
+
+    return 0;
+}
+
+static int iqs5xx_i2c_suspend(const struct device *dev)
+{
+    const struct iqs5xx_config *config = dev->config;
+
+#ifdef CONFIG_PM_DEVICE
+    int ret = pm_device_action_run(
+        config->i2c.bus,
+        PM_DEVICE_ACTION_SUSPEND
+    );
+
+    if (ret < 0 && ret != -EALREADY) {
+        LOG_ERR("Failed to suspend I2C controller: %d", ret);
+        return ret;
+    }
+#endif
+
+    LOG_INF("I2C controller suspended");
+
+    return 0;
+}
 
 static int iqs5xx_read_reg16(const struct device *dev, uint16_t reg, uint16_t *val) {
     const struct iqs5xx_config *config = dev->config;
@@ -102,6 +150,113 @@ static void iqs5xx_emit_click(const struct device *dev, struct iqs5xx_data *data
     input_report_key(dev, code, 1, true, K_FOREVER);
     data->buttons_pressed |= bit;
     k_work_schedule(&data->button_release_work, K_MSEC(IQS5XX_TAP_HOLD_WINDOW_MS));
+}
+
+static void iqs5xx_power_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct iqs5xx_data *data = CONTAINER_OF(dwork, struct iqs5xx_data, power_work);
+    const struct device *dev = data->dev;
+    const struct iqs5xx_config *config = dev->config;
+    int ret;
+    
+    int detect_state = gpio_pin_get_dt(&config->detect_gpio);
+    
+    if (detect_state < 0) {
+        LOG_ERR("Failed to read DETECT GPIO: %d", detect_state);
+        return;
+    }
+
+    /* Ignore duplicate state transitions. */
+    if (data->detect_state_valid &&
+        data->detect_state == detect_state) {
+        return;
+    }
+
+    data->detect_state = detect_state;
+    data->detect_state_valid = true;
+
+    LOG_INF("DETECT state changed: %d", detect_state);
+
+    const struct device *ext_power_dev =
+        device_get_binding("EXT_POWER");
+
+    if (ext_power_dev == NULL) {
+        LOG_ERR("EXT_POWER device not found");
+        return;
+    }
+    
+    if (detect_state) {
+        LOG_INF("trackpad is connected. Powering up...");
+
+        ret = ext_power_enable(ext_power_dev);
+        if (ret < 0) {
+            LOG_ERR("Failed to enable EXT_POWER: %d", ret);
+            return;
+        }
+        
+        k_msleep(50);
+
+        ret = iqs5xx_i2c_resume(dev);
+        if (ret < 0) {
+            LOG_ERR("Failed to resume I2C");
+            return;
+        }
+
+        k_msleep(50);
+        
+        // Reset the device.
+        gpio_pin_set_dt(&config->reset_gpio, 1);
+        k_msleep(1);
+        gpio_pin_set_dt(&config->reset_gpio, 0);
+        k_msleep(10);
+        
+        // Wait for device to be ready.
+        k_msleep(100);
+
+        // Setup device configuration.
+        ret = iqs5xx_setup_device(dev);
+        if (ret < 0) {
+            LOG_ERR("Failed to setup device: %d", ret);
+            return;
+        }
+
+        data->initialized = true;
+        LOG_INF("IQS5xx trackpad initialized");
+
+        if (config->rdy_gpio.port) {
+            gpio_pin_interrupt_configure_dt(&config->rdy_gpio, GPIO_INT_EDGE_RISING);
+        }
+        
+    } else {
+        LOG_INF("trackpad is disconnected. Powering down...");
+
+        data->initialized = false;
+        
+        if (config->rdy_gpio.port) {
+            gpio_pin_interrupt_configure_dt(&config->rdy_gpio, GPIO_INT_DISABLE);
+        }
+        
+        ret = ext_power_disable(ext_power_dev);
+        if (ret < 0) {
+            LOG_ERR("Failed to enable EXT_POWER: %d", ret);
+            return;
+        }
+
+        ret = iqs5xx_i2c_suspend(dev);
+        if (ret < 0) {
+            LOG_ERR("Failed to suspend I2C");
+            return;
+        }
+    }
+}
+
+static void iqs5xx_detect_handler(const struct device *port, struct gpio_callback *cb,
+                               gpio_port_pins_t pins) {
+    struct iqs5xx_data *data = CONTAINER_OF(cb, struct iqs5xx_data, detect_cb);
+
+    /* Restart debounce timer on every edge. */
+    k_work_reschedule(&data->power_work,
+                      K_MSEC(IQS5XX_DETECT_DEBOUNCE_MS));
 }
 
 static void iqs5xx_work_handler(struct k_work *work) {
@@ -569,10 +724,36 @@ static int iqs5xx_init(const struct device *dev) {
     }
 
     data->dev = dev;
+    k_work_init_delayable(&data->power_work, iqs5xx_power_work_handler);
     k_work_init(&data->work, iqs5xx_work_handler);
     k_work_init_delayable(&data->button_release_work, iqs5xx_button_release_work_handler);
+    
+    // Configure DETECT GPIO.
+    if (!device_is_ready(config->detect_gpio.port)) {
+        LOG_ERR("Detect GPIO not ready");
+        return -ENODEV;
+    }
 
-    // Configure reset GPIO if available.
+    ret = gpio_pin_configure_dt(&config->detect_gpio, GPIO_INPUT);
+    if (ret < 0) {
+        LOG_ERR("Failed to configure DETECT GPIO: %d", ret);
+        return ret;
+    }
+
+    gpio_init_callback(&data->detect_cb, iqs5xx_detect_handler, BIT(config->detect_gpio.pin));
+    ret = gpio_add_callback(config->detect_gpio.port, &data->detect_cb);
+    if (ret < 0) {
+        LOG_ERR("Failed to add DETECT callback: %d", ret);
+        return ret;
+    }
+
+    ret = gpio_pin_interrupt_configure_dt(&config->detect_gpio, GPIO_INT_EDGE_BOTH);
+    if (ret < 0) {
+        LOG_ERR("Failed to configure DETECT interrupt: %d", ret);
+        return ret;
+    }
+
+    // Configure RST GPIO
     if (config->reset_gpio.port) {
         if (!gpio_is_ready_dt(&config->reset_gpio)) {
             LOG_ERR("Reset GPIO not ready");
@@ -584,12 +765,6 @@ static int iqs5xx_init(const struct device *dev) {
             LOG_ERR("Failed to configure reset GPIO: %d", ret);
             return ret;
         }
-
-        // Reset the device.
-        gpio_pin_set_dt(&config->reset_gpio, 1);
-        k_msleep(1);
-        gpio_pin_set_dt(&config->reset_gpio, 0);
-        k_msleep(10);
     }
 
     // Configure RDY GPIO.
@@ -611,24 +786,13 @@ static int iqs5xx_init(const struct device *dev) {
         return ret;
     }
 
-    ret = gpio_pin_interrupt_configure_dt(&config->rdy_gpio, GPIO_INT_EDGE_RISING);
+    ret = gpio_pin_interrupt_configure_dt(&config->rdy_gpio, GPIO_INT_DISABLE);
     if (ret < 0) {
         LOG_ERR("Failed to configure RDY interrupt: %d", ret);
         return ret;
     }
 
-    // Wait for device to be ready.
-    k_msleep(100);
-
-    // Setup device configuration.
-    ret = iqs5xx_setup_device(dev);
-    if (ret < 0) {
-        LOG_ERR("Failed to setup device: %d", ret);
-        return ret;
-    }
-
-    data->initialized = true;
-    LOG_INF("IQS5xx trackpad initialized");
+    k_work_schedule(&data->power_work, K_NO_WAIT);
 
     return 0;
 }
@@ -675,8 +839,9 @@ static int iqs5xx_pm_action(const struct device *dev, enum pm_device_action acti
     static struct iqs5xx_data iqs5xx_data_##n;                                                     \
     static const struct iqs5xx_config iqs5xx_config_##n = {                                        \
         .i2c = I2C_DT_SPEC_INST_GET(n),                                                            \
+        .detect_gpio = GPIO_DT_SPEC_INST_GET(n, detect_gpios),                                     \
         .rdy_gpio = GPIO_DT_SPEC_INST_GET(n, rdy_gpios),                                           \
-        .reset_gpio = GPIO_DT_SPEC_INST_GET_OR(n, reset_gpios, {0}),                               \
+        .reset_gpio = GPIO_DT_SPEC_INST_GET(n, reset_gpios),                                       \
         .one_finger_tap = DT_INST_PROP(n, one_finger_tap),                                         \
         .press_and_hold = DT_INST_PROP(n, press_and_hold),                                         \
         .two_finger_tap = DT_INST_PROP(n, two_finger_tap),                                         \
